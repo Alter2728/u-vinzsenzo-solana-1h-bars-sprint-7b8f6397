@@ -125,43 +125,83 @@ class Rotation:
                 orders.append(order)
         return orders
 
+    def record_closes(self, state):
+        """Append this bar's close for every symbol that printed one.
+
+        A missing close means the symbol did not trade this hour;
+        skipping it keeps the return lookbacks aligned to bars
+        that actually exist instead of inventing a flat price.
+        """
+        for entry in state.hello["symbols"]:
+            symbol = entry["symbol"]
+            close = state.close(symbol)
+            if close is not None:
+                self.closes.setdefault(symbol, []).append(close)
+
+    def starter_orders(self, state):
+        """The small first-bar sleeve in the steadier names.
+
+        Five percent each is enough to participate if the tape
+        rises from the open, and small enough that the first
+        rebalance can still reshape the book cheaply.
+        """
+        orders = []
+        for symbol in STARTERS:
+            order = self.buy(state, symbol, STARTER_WEIGHT * state.equity)
+            if order is not None:
+                orders.append(order)
+        return orders
+
+    def stop_orders(self, state, rel):
+        """Sell any position sitting more than STOP below cost.
+
+        Checked every bar, not only at rebalances: in a 72-bar
+        window waiting up to eight bars to cut a loser is how a
+        small drawdown becomes the whole result.  Stopped names
+        are benched so the next rebalance cannot re-buy the same
+        falling knife on a stale momentum score.
+        """
+        orders, stopped = [], set()
+        for symbol, held in list(state.positions.items()):
+            if held.cost <= 0:
+                continue
+            if state.value(symbol, held.qty) >= held.cost * (1 - STOP):
+                continue
+            order = self.sell(state, symbol)
+            if order is not None:
+                orders.append(order)
+                stopped.add(symbol)
+                self.benched_until[symbol] = rel + BENCH
+        return orders, stopped
+
     # -- main loop ------------------------------------------------------
     def on_batch(self, state, batch):
-        for entry in state.hello["symbols"]:
-            close = state.close(entry["symbol"])
-            if close is not None:
-                self.closes.setdefault(entry["symbol"], []).append(close)
+        self.record_closes(state)
         if state.warming_up:
             return []
 
         rel = self.rel(state)
         if rel == 0:
-            orders = [o for o in (self.buy(state, s,
-                                           STARTER_WEIGHT * state.equity)
-                                  for s in STARTERS) if o is not None]
+            orders = self.starter_orders(state)
             self.sent += len(orders)
             return orders
 
-        orders, stopped = [], set()
-        for symbol, held in list(state.positions.items()):
-            if (held.cost > 0
-                    and state.value(symbol, held.qty)
-                    < held.cost * (1 - STOP)):
-                order = self.sell(state, symbol)
-                if order is not None:
-                    orders.append(order)
-                    stopped.add(symbol)
-                    self.benched_until[symbol] = rel + BENCH
+        orders, stopped = self.stop_orders(state, rel)
 
         if rel >= WARM and (rel - WARM) % EVERY == 0:
+            # Rebalance: sell whatever fell out of the positive
+            # momentum set.  Buys wait for the next bar when
+            # anything was sold, because sell proceeds never
+            # fund same-reply buys in this harness.
             keep = self.targets(state)
             sold_any = False
             for symbol in list(state.positions):
-                if symbol not in keep and symbol not in stopped:
-                    order = self.sell(state, symbol)
-                    if order is not None:
-                        orders.append(order)
-                        sold_any = True
+                if symbol in keep or symbol in stopped:
+                    continue
+                order = self.sell(state, symbol)
+                if order is not None:
+                    orders.append(order)
+                    sold_any = True
             if sold_any or stopped:
                 self.buy_tomorrow = True
             else:
